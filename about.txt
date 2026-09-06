@@ -1,0 +1,538 @@
+Project: AI-Augmented Offense-to-Defense Security Lifecycle — Vulnerable Web App, Exploitation, Detection, and Remediation
+
+A custom web application is built from scratch and intentionally designed with realistic vulnerabilities, rather than using a pre-made vulnerable app like DVWA or Metasploitable.
+
+The application simulates a small internal "user portal" — with user registration, login, profile viewing, a messaging or notes feature, and an admin panel — because this gives enough functional surface area to host multiple distinct vulnerability classes naturally, not artificially bolted on.
+
+The project follows a complete offense-to-defense security lifecycle:
+
+Vulnerable Application → Exploitation → Evidence Collection → Detection → AI-Assisted Triage → Remediation → Re-exploitation → Verification → AI-Assisted Reporting
+
+Application architecture
+
+The backend is built in Node.js/Express, with a MySQL database storing users, sessions, and user-generated content.
+
+The app is deployed locally or in an isolated VM/Docker container, never exposed to the public internet, since the entire point is controlled testing in a closed lab environment.
+
+The application is intentionally designed with four primary vulnerability classes:
+
+SQL Injection
+IDOR / Broken Access Control
+Broken Authentication
+SSRF
+
+Each vulnerability is associated with a clearly identifiable application feature/endpoint so that its exploitation, logging, detection, and remediation can be demonstrated independently.
+
+Vulnerability 1 — SQL Injection
+
+The login form and/or a search feature is initially implemented using raw, unparameterized SQL queries, where user input is concatenated directly into the SQL statement.
+
+For example, the vulnerable application may construct a query conceptually like:
+
+SELECT * FROM users
+WHERE username='USER_INPUT'
+AND password='PASSWORD_INPUT'
+
+This allows an attacker to manipulate the SQL query through specially crafted input.
+
+A controlled lab exploit can demonstrate authentication bypass or extraction of test data from the application's database.
+
+After exploitation, the vulnerable query is replaced with parameterized queries/prepared statements using the MySQL driver's parameter binding.
+
+The exact same exploit script is then executed against the patched application to demonstrate that the attack no longer succeeds.
+
+Vulnerability 2 — IDOR / Broken Access Control
+
+A feature such as viewing a user's notes or profile uses a predictable numeric object identifier:
+
+GET /notes/104
+
+The vulnerable implementation retrieves the requested object without verifying that the authenticated user actually owns that resource.
+
+For example:
+
+Alice → user_id=1
+Bob   → user_id=2
+
+Alice logs in
+       ↓
+GET /notes/2
+       ↓
+Bob's private note is returned
+
+This demonstrates Insecure Direct Object Reference / Broken Access Control.
+
+The remediation adds a server-side authorization check for every object access, verifying that the authenticated user's identity matches the resource owner before returning the data.
+
+The same IDOR exploit is then re-run against the patched application and should receive a rejection such as 403 Forbidden.
+
+Vulnerability 3 — Broken Authentication
+
+The application contains an intentionally flawed authentication/session implementation.
+
+If JWTs are used, the vulnerable implementation may incorrectly validate tokens or fail to enforce the expected signing algorithm and signature verification.
+
+Alternatively, a traditional session implementation can be intentionally configured with insecure session handling, such as inadequate expiry or invalidation.
+
+The exploitation phase demonstrates that an attacker can manipulate authentication state and obtain unauthorized access, such as access to the administrative interface.
+
+The vulnerability is then remediated using proper cryptographic verification, an explicit algorithm allowlist, expiration validation, and secure session/token handling.
+
+The original exploit is executed again to demonstrate:
+
+BEFORE:
+Normal user → manipulated authentication → Admin access
+
+AFTER:
+Normal user → manipulated authentication → Rejected
+Vulnerability 4 — SSRF
+
+The application contains a feature such as:
+
+Import profile picture from URL
+
+or:
+
+Fetch webpage preview
+
+The server accepts a user-supplied URL and makes an outbound HTTP request.
+
+The vulnerable implementation does not sufficiently validate where the server is connecting.
+
+For the controlled lab, an internal test service is created inside the isolated environment.
+
+The attack demonstrates:
+
+Attacker
+   ↓
+Web Application
+   ↓
+Internal Test Service
+   ↓
+Sensitive test response
+
+This demonstrates the mechanics and impact of Server-Side Request Forgery without interacting with real cloud metadata services or external systems.
+
+The remediation introduces strict destination validation, including allowed destinations and blocking private/internal address ranges.
+
+The same SSRF exploit is then re-run to verify that access to unauthorized internal resources is rejected.
+
+Exploitation phase
+
+For each vulnerability, a custom Python script is written using the requests library to actually carry out the attack programmatically rather than simply clicking through Burp Suite manually.
+
+The exploit scripts are organized as separate modules:
+
+exploits/
+├── sqli.py
+├── idor.py
+├── auth.py
+├── ssrf.py
+├── common.py
+└── evidence.py
+
+Each exploit performs the attack against the isolated application and records structured evidence.
+
+Instead of producing only screenshots, every exploit generates a standardized JSON evidence record containing information such as:
+
+{
+  "timestamp": "...",
+  "vulnerability": "IDOR",
+  "endpoint": "/notes/17",
+  "method": "GET",
+  "payload": "...",
+  "authenticated_user": 5,
+  "expected_behavior": "Access denied",
+  "observed_behavior": "Private resource returned",
+  "status_code": 200,
+  "success": true
+}
+
+This evidence becomes the common input for the detection, AI triage, reporting, and remediation-verification stages.
+
+Burp Suite or OWASP ZAP can optionally be used alongside the custom scripts to demonstrate familiarity with industry-standard security testing tools, while the Python scripts remain responsible for the reproducible exploitation and evidence collection.
+
+Structured security-event logging
+
+Rather than relying entirely on Wazuh to identify vulnerabilities by searching raw HTTP request strings, the application produces security-relevant structured events at important points in the application.
+
+For example, an authorization failure can generate an event such as:
+
+{
+  "event_type": "authorization_failure",
+  "vulnerability_context": "idor",
+  "user_id": 5,
+  "requested_object": 17,
+  "object_owner": 8,
+  "endpoint": "/notes/17"
+}
+
+A SQL injection attempt can generate a structured event containing the endpoint, request characteristics, and detection-relevant input information.
+
+Similarly, authentication failures and suspicious outbound requests from the SSRF functionality are logged as structured security events.
+
+The application therefore acts as the first source of security context:
+
+HTTP Request
+     ↓
+Express Application
+     ↓
+Security-Relevant Event
+     ↓
+Structured JSON Log
+
+This makes the logs much more useful for detection engineering than relying solely on unstructured web-server access logs.
+
+Detection layer — Wazuh integration
+
+The application's structured security logs are forwarded to Wazuh as a log source.
+
+Custom Wazuh rules are written specifically for the application's security events rather than relying exclusively on default rules.
+
+Wazuh is responsible for detection and correlation, while the application provides the relevant security context.
+
+For example:
+
+SQL Injection
+event_type = suspicious_input
+vulnerability_context = sqli
+endpoint = /login
+
+can trigger a custom SQL Injection detection rule.
+
+IDOR
+
+The application records events such as:
+
+event_type = authorization_failure
+vulnerability_context = idor
+requested_object = 17
+object_owner = 8
+user_id = 5
+
+Repeated authorization failures or object enumeration attempts can then be correlated by Wazuh.
+
+Broken Authentication
+
+Authentication-related events can contain information such as:
+
+event_type = authentication_failure
+reason = invalid_signature
+endpoint = /admin
+
+which can trigger custom authentication-related detection rules.
+
+SSRF
+
+The application can record:
+
+event_type = outbound_request
+vulnerability_context = ssrf
+destination = internal_service
+blocked = false
+
+or, after remediation:
+
+event_type = outbound_request
+vulnerability_context = ssrf
+destination = private_ip
+blocked = true
+
+Wazuh can then detect and alert on these security-relevant events.
+
+The resulting architecture is:
+
+Attack
+  ↓
+Node/Express Application
+  ↓
+Structured Security Event
+  ↓
+Wazuh
+  ↓
+Custom Detection Rule
+  ↓
+Alert
+
+This approach makes the detection pipeline more reliable and gives the Wazuh rules meaningful application-level context instead of forcing the SIEM to reconstruct the entire attack from raw HTTP strings.
+
+AI Component 1 — Triage layer validated against known ground truth
+
+The alerts generated by Wazuh are passed through the existing AI-assisted triage layer.
+
+The AI receives the Wazuh alert together with the structured security event and relevant contextual information.
+
+It explains the alert in plain language, identifies the likely vulnerability/attack type, maps it to an appropriate MITRE ATT&CK technique where applicable, and produces a severity/priority recommendation.
+
+For example:
+
+Wazuh Alert
+     ↓
+Structured Security Event
+     ↓
+AI Triage
+     ↓
+Classification
+MITRE Mapping
+Severity
+Explanation
+
+Because the exact attack that caused each alert is already known — it was deliberately executed using the project's exploit scripts — the AI's output can be evaluated against known ground truth.
+
+For example:
+
+Ground Truth:
+SQL Injection
+
+AI Classification:
+SQL Injection
+
+Ground Truth Severity:
+High
+
+AI Severity:
+High
+
+Ground Truth Technique:
+T1190
+
+AI Mapping:
+T1190
+
+The project therefore does not simply claim that the AI works.
+
+Its performance can be measured using metrics such as:
+
+Attack classification accuracy
+MITRE ATT&CK mapping accuracy
+Severity agreement
+False positives
+False negatives
+
+This turns the AI triage component into an evaluated security-assistance system rather than an opaque AI feature.
+
+AI Component 2 — Automated vulnerability report drafting
+
+Once an exploit is successfully executed, its structured evidence is passed to an AI reporting component.
+
+The AI receives information such as:
+
+Vulnerability
+Endpoint
+HTTP Method
+Payload
+Request
+Response
+Status Code
+Observed Behavior
+Expected Behavior
+Timestamp
+
+It is instructed to draft the relevant section of a professional penetration-testing report.
+
+The AI generates:
+
+Description
+Impact
+Suggested Remediation
+
+For example, the raw evidence:
+
+GET /notes/17
+Authenticated user = 5
+Resource owner = 8
+Response = 200
+Private note returned
+
+can be transformed into professional report language describing the vulnerability and its security impact.
+
+The AI-generated content is reviewed and corrected manually before being included in the final report.
+
+The analyst remains responsible for running the exploit, verifying the vulnerability, determining its actual impact, and confirming the remediation.
+
+The AI's role is to accelerate and standardize documentation rather than autonomously determine whether a vulnerability exists.
+
+Remediation phase
+
+Each vulnerability is fixed using appropriate secure-development practices.
+
+SQL Injection
+
+Replace string-concatenated SQL with parameterized queries/prepared statements.
+
+Raw SQL concatenation
+        ↓
+Parameterized query
+IDOR
+
+Implement server-side authorization and ownership checks for every object access.
+
+Requested object
+      ↓
+Check authenticated user
+      ↓
+Check resource ownership
+      ↓
+Allow / Deny
+Broken Authentication
+
+Implement proper authentication validation, including:
+
+Cryptographic signature verification
+Explicit algorithm allowlisting
+Token/session expiration
+Secure session handling
+Proper logout/invalidation
+SSRF
+
+Implement destination validation including:
+
+Allowed destinations
+Hostname validation
+IP resolution
+Blocking private/internal address ranges
+Rejecting unauthorized destinations
+Verification phase
+
+After every vulnerability is remediated, the exact same exploit script from the exploitation phase is executed again.
+
+This is important because the project does not consider a vulnerability fixed simply because the source code was changed.
+
+The attack itself must demonstrate that the vulnerability is no longer exploitable.
+
+For example:
+
+SQLi
+
+BEFORE
+Exploit → Authentication bypass ✓
+
+AFTER
+Same exploit → Authentication rejected ✓
+IDOR
+
+BEFORE
+Exploit → Other user's note returned ✓
+
+AFTER
+Same exploit → 403 Forbidden ✓
+Broken Authentication
+
+BEFORE
+Modified authentication → Admin access ✓
+
+AFTER
+Same modified authentication → Rejected ✓
+SSRF
+
+BEFORE
+Exploit → Internal service accessed ✓
+
+AFTER
+Same exploit → Internal destination blocked ✓
+
+The before-and-after results are captured as structured verification evidence.
+
+This evidence can also be passed to the AI reporting layer to draft the Verification of Fix section.
+
+Reporting
+
+Each vulnerability produces a short professional penetration-testing report containing:
+
+Description
+Impact
+Steps to Reproduce
+Evidence
+Remediation
+Verification of Fix
+
+The Description, Impact, and Remediation sections are initially drafted by the AI from the structured exploit evidence.
+
+The Verification of Fix section is generated from the before-and-after exploitation results.
+
+All AI-generated content is manually reviewed and finalized.
+
+Therefore, the final report remains grounded in actual exploitation evidence and verified remediation, rather than AI-generated assumptions.
+
+Complete project architecture
+
+The complete system can be represented as:
+
+                       OFFENSE
+                          │
+                          ▼
+              ┌─────────────────────┐
+              │ Vulnerable Web App  │
+              │ Node + Express      │
+              │ MySQL               │
+              └──────────┬──────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ Python Exploits  │
+                │ SQLi             │
+                │ IDOR             │
+                │ Auth             │
+                │ SSRF             │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ Structured       │
+                │ Evidence + Logs  │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │      Wazuh       │
+                │ Detection +      │
+                │ Correlation      │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │   AI Triage      │
+                │ Classification   │
+                │ MITRE Mapping    │
+                │ Severity         │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ AI Report        │
+                │ Generation       │
+                └────────┬─────────┘
+                         │
+                         ▼
+                       DEFENSE
+                         │
+                         ▼
+                ┌──────────────────┐
+                │    Remediation   │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ Same Exploits    │
+                │ Re-executed      │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ Fix Verification │
+                └────────┬─────────┘
+                         │
+                         ▼
+                ┌──────────────────┐
+                │ Final Pentest    │
+                │ Report           │
+                └──────────────────┘
+What this demonstrates as a whole
+
+The project demonstrates secure/insecure coding pattern recognition, practical exploitation skill, custom Python-based security testing, structured security-event engineering, Wazuh detection and correlation, AI-assisted SOC triage, measurable AI evaluation against known ground truth, AI-assisted penetration-testing report generation, secure remediation, and exploit-based verification of fixes.
+
+Rather than treating AI as an autonomous security decision-maker, the project uses AI as an assistive layer grounded in evidence generated by known attacks.
+
+The complete lifecycle is therefore:
+
+Build the vulnerability → exploit it → capture structured evidence → detect it with Wazuh → triage it with AI → document it with AI → remediate it → rerun the same exploit → verify the fix → finalize the report.

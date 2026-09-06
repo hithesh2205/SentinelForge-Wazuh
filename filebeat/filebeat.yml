@@ -1,0 +1,28 @@
+filebeat.inputs:
+- type: log
+  enabled: true
+  paths:
+    - /var/log/app/security.log
+  json:
+    keys_under_root: true
+    overwrite_keys: true
+    add_error_key: true
+  fields:
+    app_name: sentinelforge
+  fields_under_root: true
+
+output.logstash:
+  hosts: ["wazuh-manager:1515"]
+  ssl.enabled: false
+
+processors:
+  - add_host_metadata: ~
+  - add_docker_metadata: ~
+
+logging.level: info
+logging.to_files: true
+logging.files:
+  path: /var/log/filebeat
+  name: filebeat
+  keepfiles: 7
+  permissions: 0644
